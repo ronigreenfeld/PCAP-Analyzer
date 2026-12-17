@@ -152,10 +152,18 @@ def process_pcap_file(file_bytes: bytes, filename: str):
             st.session_state["pcap_data"] = result
             st.session_state["loaded_file_name"] = filename
             st.session_state["chat_messages"] = []  # Reset chat for new file
-            st.session_state.pop("_last_table_selected_tx", None)
-            st.session_state.pop("inspector_selectbox", None)
-            st.session_state.pop("_last_flow_table_selected", None)
-            st.session_state.pop("flow_selectbox", None)
+            for stale_key in (
+                "_last_table_selected_tx",
+                "inspector_selectbox",
+                "_last_flow_table_selected",
+                "flow_selectbox",
+                "v2_filter_protocol",
+                "v2_filter_ports_multi",
+                "v2_filter_ips_multi",
+                "v2_filter_min_pkts",
+                "v2_seq_direction_filter",
+            ):
+                st.session_state.pop(stale_key, None)
     except Exception as e:
         st.error(f"Error parsing capture file: {e}")
     finally:
