@@ -21,7 +21,12 @@ from pcap_parser import parse_pcap, serialize_transactions_for_rag
 
 import flow_analyzer
 importlib.reload(flow_analyzer)
-from flow_analyzer import extract_flows
+from flow_analyzer import (
+    extract_flows,
+    extract_basic_features,
+    extract_custom_features,
+    summarize_flow_behavior,
+)
 
 # Load environment variables from .env if present (force reload to pick up changes)
 load_dotenv(override=True)
@@ -184,6 +189,24 @@ def style_status_codes(row):
     return [""] * len(row)
 
 
+def style_packet_direction(row):
+    """Apply subtle row tinting for the 30-packet table based on packet Direction.
+
+    Color mapping matches the Section 12 Plotly bar chart (Blue / Orange / Gray):
+      -  1 (Client -> Server): subtle blue
+      - -1 (Server -> Client): subtle orange
+      -  0 (Zero-Padded):      subtle gray
+    """
+    direction = row.get("Direction")
+    if direction == 1:
+        return ["background-color: rgba(31, 119, 180, 0.12); color: #154360;"] * len(row)
+    if direction == -1:
+        return ["background-color: rgba(255, 127, 14, 0.14); color: #9c4a00;"] * len(row)
+    if direction == 0:
+        return ["background-color: rgba(160, 174, 192, 0.15); color: #718096;"] * len(row)
+    return [""] * len(row)
+
+
 # ---------------------------------------------------------
 # Sidebar: File Upload, Demo, Settings & Filters
 # ---------------------------------------------------------
@@ -296,7 +319,7 @@ summary = data["summary"]
 transactions = data["transactions"]
 flows = data.get("flows", [])
 
-tab_v1, tab_v2 = st.tabs(["🌐 HTTP Analysis (V1)", "🔀 General Flow Analysis (V2)"])
+tab_v1, tab_v2 = st.tabs(["🌐 HTTP Analysis", "🔀 General Flow Analysis"])
 
 with tab_v1:
 
@@ -637,7 +660,7 @@ with tab_v1:
 # General Flow Analysis (V2) - Section 11
 # ---------------------------------------------------------
 with tab_v2:
-    st.header("🔀 General Flow Selection & Overview (V2)")
+    st.header("🔀 General Flow Selection & Overview")
     st.markdown(
         "**How Flows Are Identified:** TCP and UDP packets are grouped into bidirectional flows using a "
         "canonical 5-tuple `(protocol, min(endpoint_A, endpoint_B), max(endpoint_A, endpoint_B))`, "
@@ -650,8 +673,12 @@ with tab_v2:
     if not flows:
         st.warning("No TCP or UDP flows were found in this capture.")
     else:
-        # Compact inline filter bar scoped exclusively to V2 General Flow Analysis
+        # Compact inline multi-select filter bar scoped exclusively to V2 General Flow Analysis
+        # Options are populated dynamically from all extracted flows (empty selection = show all)
         available_protocols = sorted({f["protocol"] for f in flows if f.get("protocol")})
+        available_ports = sorted({p for f in flows for p in (f["client_port"], f["server_port"])})
+        available_ips = sorted({ip for f in flows for ip in (f["client_ip"], f["server_ip"])})
+
         f_col1, f_col2, f_col3, f_col4 = st.columns(4)
         with f_col1:
             v2_filter_protocols = st.multiselect(
@@ -661,16 +688,18 @@ with tab_v2:
                 key="v2_filter_protocol",
             )
         with f_col2:
-            v2_filter_ports_raw = st.text_input(
+            v2_filter_ports = st.multiselect(
                 "Port (Client or Server)",
-                placeholder="e.g. 5554, 5555",
-                key="v2_filter_ports",
+                options=available_ports,
+                default=[],
+                key="v2_filter_ports_multi",
             )
         with f_col3:
-            v2_filter_ip = st.text_input(
+            v2_filter_ips = st.multiselect(
                 "IP Address (Client or Server)",
-                placeholder="e.g. 127.0.0.1",
-                key="v2_filter_ip",
+                options=available_ips,
+                default=[],
+                key="v2_filter_ips_multi",
             )
         with f_col4:
             v2_filter_min_pkts = st.number_input(
@@ -681,30 +710,26 @@ with tab_v2:
                 key="v2_filter_min_pkts",
             )
 
-        # Apply V2 filters sequentially to produce filtered_flows
+        # Apply V2 multi-select filters sequentially to produce filtered_flows
         filtered_flows = flows
 
         if v2_filter_protocols:
             filtered_flows = [f for f in filtered_flows if f["protocol"] in v2_filter_protocols]
 
-        if v2_filter_ports_raw.strip():
-            # Parse comma-separated port numbers and match either client_port or server_port
-            port_tokens = [tok.strip() for tok in v2_filter_ports_raw.split(",") if tok.strip()]
-            target_ports = {int(tok) for tok in port_tokens if tok.isdigit()}
-            if target_ports:
-                filtered_flows = [
-                    f for f in filtered_flows
-                    if f["client_port"] in target_ports or f["server_port"] in target_ports
-                ]
-            else:
-                filtered_flows = []
-
-        if v2_filter_ip.strip():
-            # Substring match against either client_ip or server_ip
-            ip_query = v2_filter_ip.strip().lower()
+        if v2_filter_ports:
+            # Keep flows where either client_port or server_port is in the selected ports
+            selected_ports_set = set(v2_filter_ports)
             filtered_flows = [
                 f for f in filtered_flows
-                if ip_query in f["client_ip"].lower() or ip_query in f["server_ip"].lower()
+                if f["client_port"] in selected_ports_set or f["server_port"] in selected_ports_set
+            ]
+
+        if v2_filter_ips:
+            # Keep flows where either client_ip or server_ip is in the selected IPs
+            selected_ips_set = set(v2_filter_ips)
+            filtered_flows = [
+                f for f in filtered_flows
+                if f["client_ip"] in selected_ips_set or f["server_ip"] in selected_ips_set
             ]
 
         if v2_filter_min_pkts > 1:
@@ -780,30 +805,292 @@ with tab_v2:
             )
             sel_flow = flow_options[selected_flow_key]
 
+            # Extract Section 12 basic flow features (first 30 packets + whole-flow aggregates)
+            basic_features = extract_basic_features(sel_flow, max_packets=30)
+
+            # 1. Unified Flow Overview & Whole-Flow Directional Aggregates Card
+            with st.container(border=True):
+                st.markdown(
+                    f"**Flow #{sel_flow['flow_id']}** | `{sel_flow['protocol']}` | "
+                    f"**Client:** `{sel_flow['client_ip']}:{sel_flow['client_port']}` ➔ "
+                    f"**Server:** `{sel_flow['server_ip']}:{sel_flow['server_port']}`"
+                )
+
+                # Show only HH:MM:SS.mmm in metric cards to avoid truncation; full date+time in tooltip
+                start_time_short = sel_flow["start_time_str"].split()[-1] if sel_flow["start_time_str"] != "N/A" else "N/A"
+                end_time_short = sel_flow["end_time_str"].split()[-1] if sel_flow["end_time_str"] != "N/A" else "N/A"
+
+                # Row 1: Timing & Total Volume
+                r1_c1, r1_c2, r1_c3, r1_c4 = st.columns(4)
+                with r1_c1:
+                    st.metric("Total Packets", f"{sel_flow['packet_count']:,}")
+                with r1_c2:
+                    st.metric("Duration", f"{basic_features['duration_sec']:.4f} s")
+                with r1_c3:
+                    st.metric("Start Time", start_time_short, help=sel_flow["start_time_str"])
+                with r1_c4:
+                    st.metric("End Time", end_time_short, help=sel_flow["end_time_str"])
+
+                st.divider()
+
+                # Scope toggle: First 30 Packets Only (default) vs. Full Flow (All Packets)
+                # Row 1 above always shows the full flow overview; this toggle controls Row 2 directional aggregates.
+                agg_scope = st.radio(
+                    "Aggregate Metrics Scope:",
+                    options=["First 30 Packets Only", "Full Flow (All Packets)"],
+                    index=0,
+                    horizontal=True,
+                    key="v2_aggregate_scope",
+                )
+
+                if agg_scope == "First 30 Packets Only":
+                    disp_c2s_pkts = basic_features["first_n_c2s_packets"]
+                    disp_s2c_pkts = basic_features["first_n_s2c_packets"]
+                    disp_c2s_bytes = basic_features["first_n_c2s_bytes"]
+                    disp_s2c_bytes = basic_features["first_n_s2c_bytes"]
+                else:
+                    disp_c2s_pkts = basic_features["c2s_packets"]
+                    disp_s2c_pkts = basic_features["s2c_packets"]
+                    disp_c2s_bytes = basic_features["c2s_bytes"]
+                    disp_s2c_bytes = basic_features["s2c_bytes"]
+
+                # Row 2: Directional Aggregates (Section 12)
+                r2_c1, r2_c2, r2_c3, r2_c4 = st.columns(4)
+                with r2_c1:
+                    st.metric("Client → Server Packets", f"{disp_c2s_pkts:,}")
+                with r2_c2:
+                    st.metric("Server → Client Packets", f"{disp_s2c_pkts:,}")
+                with r2_c3:
+                    st.metric("Client → Server Bytes", f"{disp_c2s_bytes:,}")
+                with r2_c4:
+                    st.metric("Server → Client Bytes", f"{disp_s2c_bytes:,}")
+
+                if agg_scope == "First 30 Packets Only":
+                    st.caption(
+                        f"First 30 packets duration: **{basic_features['first_n_duration_sec']:.4f} s** "
+                        f"({basic_features['actual_packets_used']} real packets included)."
+                    )
+
+            # 2. First 30 Packets Feature Vector (Section 12)
+            st.subheader("📊 Basic Flow Features — First 30 Packets")
+            st.caption(
+                f"**Direction Encoding:** `1` = Client → Server, `-1` = Server → Client, `0` = Zero-padded.  \n"
+                f"**Missing-Packet Policy:** Fixed-length vector of 30 packets using zero-padding "
+                f"(**{basic_features['actual_packets_used']}** real packets, "
+                f"**{basic_features['padded_count']}** zero-padded)."
+            )
+
+            # Build 30-row DataFrame for both the table and Plotly bar chart
+            direction_labels = {
+                1: "Client → Server",
+                -1: "Server → Client",
+                0: "Zero-Padded",
+            }
+            seq_rows = [
+                {
+                    "Packet #": i + 1,
+                    "Size (Bytes)": basic_features["packet_sizes"][i],
+                    "Direction": basic_features["packet_directions"][i],
+                    "Direction Label": direction_labels.get(basic_features["packet_directions"][i], "Zero-Padded"),
+                    "IAT (sec)": basic_features["packet_iats"][i],
+                    "Padded": i >= basic_features["actual_packets_used"],
+                }
+                for i in range(len(basic_features["packet_sizes"]))
+            ]
+            seq_df = pd.DataFrame(seq_rows)
+
+            feat_col_left, feat_col_right = st.columns([1.1, 1.2])
+            with feat_col_left:
+                # Multi-select direction filter for the 30-packet table (empty = show all)
+                dir_filter_map = {
+                    "Client → Server (1)": 1,
+                    "Server → Client (-1)": -1,
+                    "Zero-Padded (0)": 0,
+                }
+                selected_dir_labels = st.multiselect(
+                    "Filter by Direction:",
+                    options=list(dir_filter_map.keys()),
+                    default=[],
+                    key="v2_seq_direction_filter",
+                )
+
+                filtered_seq_df = seq_df
+                if selected_dir_labels:
+                    allowed_dirs = {dir_filter_map[lbl] for lbl in selected_dir_labels}
+                    filtered_seq_df = seq_df[seq_df["Direction"].isin(allowed_dirs)]
+
+                if filtered_seq_df.empty:
+                    st.info("No packets match the selected direction filter.")
+                else:
+                    styled_seq_df = (
+                        filtered_seq_df[["Packet #", "Size (Bytes)", "Direction", "IAT (sec)", "Padded"]]
+                        .style.apply(style_packet_direction, axis=1)
+                    )
+                    st.dataframe(
+                        styled_seq_df,
+                        width="stretch",
+                        hide_index=True,
+                        height=360,
+                        column_config={
+                            "Packet #": st.column_config.NumberColumn(width="small"),
+                            "Size (Bytes)": st.column_config.NumberColumn(width="small"),
+                            "Direction": st.column_config.NumberColumn(width="small"),
+                            "IAT (sec)": st.column_config.NumberColumn(format="%.6f"),
+                            "Padded": st.column_config.CheckboxColumn(width="small"),
+                        },
+                    )
+            with feat_col_right:
+                # Keep full 30-packet sequence visible on the chart using Blue / Orange / Gray palette
+                fig_sizes = px.bar(
+                    seq_df,
+                    x="Packet #",
+                    y="Size (Bytes)",
+                    color="Direction Label",
+                    color_discrete_map={
+                        "Client → Server": "#1f77b4",
+                        "Server → Client": "#ff7f0e",
+                        "Zero-Padded": "#d3d3d3",
+                    },
+                    title="First 30 Packet Sizes by Direction",
+                )
+                fig_sizes.update_layout(
+                    height=360,
+                    margin=dict(t=40, b=20, l=10, r=10),
+                    legend_title_text="Direction",
+                    xaxis=dict(dtick=5),
+                )
+                st.plotly_chart(fig_sizes, use_container_width=True)
+
+            # 3. Additional Custom Features (Section 13)
             st.divider()
-            st.subheader(f"📋 Selected Flow Summary — Flow #{sel_flow['flow_id']}")
+            st.subheader("🔬 Additional Custom Features")
 
-            row1_c1, row1_c2, row1_c3 = st.columns(3)
-            with row1_c1:
-                st.metric("Client (IP:Port)", f"{sel_flow['client_ip']}:{sel_flow['client_port']}")
-            with row1_c2:
-                st.metric("Server (IP:Port)", f"{sel_flow['server_ip']}:{sel_flow['server_port']}")
-            with row1_c3:
-                st.metric("Protocol", sel_flow["protocol"])
+            # Sync Section 13 scope with the aggregate scope toggle selected above
+            custom_max_packets = 30 if agg_scope == "First 30 Packets Only" else None
+            custom_features = extract_custom_features(sel_flow, max_packets=custom_max_packets)
 
-            # Show only HH:MM:SS.mmm in metric cards to avoid truncation; full date+time in tooltip
-            start_time_short = sel_flow["start_time_str"].split()[-1] if sel_flow["start_time_str"] != "N/A" else "N/A"
-            end_time_short = sel_flow["end_time_str"].split()[-1] if sel_flow["end_time_str"] != "N/A" else "N/A"
+            st.caption(
+                f"**Active Scope:** `{agg_scope}` "
+                f"(computed over **{custom_features['packets_analyzed']}** real packets)."
+            )
 
-            row2_c1, row2_c2, row2_c3, row2_c4 = st.columns(4)
-            with row2_c1:
-                st.metric("Start Time", start_time_short, help=sel_flow["start_time_str"])
-            with row2_c2:
-                st.metric("End Time", end_time_short, help=sel_flow["end_time_str"])
-            with row2_c3:
-                st.metric("Duration", f"{sel_flow['duration_sec']:.4f} s")
-            with row2_c4:
-                st.metric("Total Packets", f"{sel_flow['packet_count']:,}")
+            # Compact 4-column summary metric card
+            with st.container(border=True):
+                cf_c1, cf_c2, cf_c3, cf_c4 = st.columns(4)
+                with cf_c1:
+                    st.metric(
+                        "Byte Asymmetry",
+                        f"{custom_features['byte_asymmetry']:+.4f}",
+                        help=(
+                            f"Profile: {custom_features['asymmetry_label']}. "
+                            "Ranges from -1.0 (Server-heavy) to +1.0 (Client-heavy); 0.0 is balanced."
+                        ),
+                    )
+                with cf_c2:
+                    st.metric(
+                        "Bursts (Avg Size)",
+                        f"{custom_features['burst_count']} ({custom_features['avg_burst_size']:.2f} pkts)",
+                        help=f"Max burst: {custom_features['max_burst_size']} packets in a single direction.",
+                    )
+                with cf_c3:
+                    st.metric(
+                        "Max Idle Gap (IAT)",
+                        f"{custom_features['iat_max_gap']:.4f} s",
+                        help=(
+                            f"Mean IAT: {custom_features['iat_mean']:.6f} s | "
+                            f"IAT Std: {custom_features['iat_std']:.6f} s"
+                        ),
+                    )
+                with cf_c4:
+                    pure_ack_display = (
+                        f"{custom_features['pure_ack_ratio_pct']:.1f}%"
+                        if custom_features["is_tcp"] and custom_features["pure_ack_ratio_pct"] is not None
+                        else "N/A (UDP)"
+                    )
+                    st.metric(
+                        "Pure-ACK Ratio",
+                        pure_ack_display,
+                        help="Share of zero-payload TCP ACK packets (no SYN/FIN/RST) out of analyzed packets.",
+                    )
 
-    st.divider()
-    st.info("Flow feature extraction will be added in the next step.")
+            # Rule-based behavioral interpretation (computed locally, no LLM/API)
+            st.info(f"**Behavioral Summary:** {summarize_flow_behavior(custom_features)}")
+
+            # Detailed breakdown: summary table (left) + TCP flags bar chart or UDP note (right)
+            custom_col_left, custom_col_right = st.columns([1.45, 1.0])
+
+            with custom_col_left:
+                custom_summary_rows = [
+                    {
+                        "Feature": "Byte Asymmetry Ratio",
+                        "Value": f"{custom_features['byte_asymmetry']:+.4f} ({custom_features['asymmetry_label']})",
+                        "Interpretation": "Client vs. Server byte balance (-1 to +1)",
+                    },
+                    {
+                        "Feature": "Burst Count",
+                        "Value": str(custom_features["burst_count"]),
+                        "Interpretation": "Total directional conversation turns",
+                    },
+                    {
+                        "Feature": "Avg / Max Burst Size",
+                        "Value": f"{custom_features['avg_burst_size']:.2f} / {custom_features['max_burst_size']} pkts",
+                        "Interpretation": "Mean / max consecutive same-direction pkts",
+                    },
+                    {
+                        "Feature": "Mean IAT",
+                        "Value": f"{custom_features['iat_mean']:.6f} s",
+                        "Interpretation": "Mean gap between consecutive packets",
+                    },
+                    {
+                        "Feature": "IAT Std Dev",
+                        "Value": f"{custom_features['iat_std']:.6f} s",
+                        "Interpretation": "Timing variability (higher = bursty/idle)",
+                    },
+                    {
+                        "Feature": "Max Idle Gap (IAT)",
+                        "Value": f"{custom_features['iat_max_gap']:.6f} s",
+                        "Interpretation": "Longest silent pause in the flow",
+                    },
+                    {
+                        "Feature": "Pure-ACK Ratio",
+                        "Value": pure_ack_display,
+                        "Interpretation": (
+                            "Share of zero-payload TCP ACK packets"
+                            if custom_features["is_tcp"]
+                            else "Not applicable for UDP flows"
+                        ),
+                    },
+                ]
+                custom_summary_df = pd.DataFrame(custom_summary_rows)
+                st.dataframe(
+                    custom_summary_df,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "Feature": st.column_config.TextColumn(width="medium"),
+                        "Value": st.column_config.TextColumn(width="medium"),
+                        "Interpretation": st.column_config.TextColumn(width="large"),
+                    },
+                )
+
+            with custom_col_right:
+                if custom_features["is_tcp"] and custom_features["tcp_flags_summary"] is not None:
+                    flags_df = pd.DataFrame(
+                        list(custom_features["tcp_flags_summary"].items()),
+                        columns=["TCP Flag", "Packet Count"],
+                    )
+                    fig_flags = px.bar(
+                        flags_df,
+                        x="TCP Flag",
+                        y="Packet Count",
+                        title="TCP Control Flags & Pure-ACK Counts",
+                        color_discrete_sequence=["#1f77b4"],
+                    )
+                    fig_flags.update_layout(
+                        height=280,
+                        margin=dict(t=40, b=20, l=10, r=10),
+                        showlegend=False,
+                    )
+                    st.plotly_chart(fig_flags, use_container_width=True)
+                else:
+                    st.info("TCP control flag breakdown is not applicable for UDP flows.")
